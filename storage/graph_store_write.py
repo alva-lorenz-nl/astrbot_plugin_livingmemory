@@ -1,0 +1,744 @@
+"""GraphStore 的写入方法集合。
+
+宿主契约：``_connect`` / ``_now_iso`` / ``_to_json`` / ``_chunked`` /
+``_tokenize_cjk_text`` 由 ``GraphStore`` 提供。
+"""
+
+from __future__ import annotations
+
+import aiosqlite
+
+from ..core.models.graph_models import GraphEdge, GraphEntry, GraphNode
+
+
+class GraphStoreWriteMixin:
+    """GraphStore 的写入方法集合。"""
+
+    async def upsert_node(self, node: GraphNode) -> int:
+        """Insert or update one graph node and return its identifier."""
+        now = self._now_iso()
+        async with self._connect() as db:
+            node_id = await self._upsert_node(db, node, now)
+            await db.commit()
+            return node_id
+
+    async def upsert_nodes(self, nodes: list[GraphNode]) -> dict[str, int]:
+        """Insert or update nodes in one transaction."""
+        if not nodes:
+            return {}
+
+        now = self._now_iso()
+        node_key_to_id: dict[str, int] = {}
+        async with self._connect() as db:
+            for node in nodes:
+                node_key_to_id[node.node_key] = await self._upsert_node(db, node, now)
+            await db.commit()
+        return node_key_to_id
+
+    async def _upsert_node(
+        self,
+        db: aiosqlite.Connection,
+        node: GraphNode,
+        now: str,
+    ) -> int:
+        cursor = await db.execute(
+            """
+            INSERT INTO graph_nodes(
+                node_key, node_type, node_value, canonical_value,
+                metadata, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(node_key) DO UPDATE SET
+                node_value = excluded.node_value,
+                metadata = excluded.metadata,
+                updated_at = excluded.updated_at
+            """,
+            (
+                node.node_key,
+                node.node_type,
+                node.value,
+                node.canonical_value,
+                self._to_json(node.metadata),
+                now,
+                now,
+            ),
+        )
+        cursor = await db.execute(
+            "SELECT id FROM graph_nodes WHERE node_key = ?",
+            (node.node_key,),
+        )
+        row = await cursor.fetchone()
+        node_id = int(row[0])
+        # bigram FTS 没有触发器（内容需要 Python 侧展开），在这里同步维护。
+        await db.execute(
+            "DELETE FROM livingmemory_graph_nodes_bigram_fts WHERE rowid = ?",
+            (node_id,),
+        )
+        await db.execute(
+            "INSERT INTO livingmemory_graph_nodes_bigram_fts(rowid, tokenized) "
+            "VALUES (?, ?)",
+            (node_id, self._tokenize_cjk_text(node.canonical_value)),
+        )
+        return node_id
+
+    async def add_edge(
+        self,
+        edge: GraphEdge,
+        node_key_to_id: dict[str, int],
+    ) -> int:
+        """Insert or update one graph edge and return its identifier.
+
+        Uses semantic_edge_key for cross-memory merging:
+        when the same semantic edge already exists (from a different memory),
+        confidence is updated via EMA and weight accumulates evidence.
+        """
+        source_node_id = node_key_to_id[edge.source_key]
+        target_node_id = node_key_to_id[edge.target_key]
+        now = self._now_iso()
+        async with self._connect() as db:
+            edge_id = await self._add_edge(
+                db,
+                edge,
+                source_node_id,
+                target_node_id,
+                now,
+            )
+            await db.commit()
+            return edge_id
+
+    async def add_edges(
+        self,
+        edges: list[GraphEdge],
+        node_key_to_id: dict[str, int],
+    ) -> dict[str, int]:
+        """Insert or update edges in one transaction."""
+        if not edges:
+            return {}
+
+        now = self._now_iso()
+        edge_key_to_id: dict[str, int] = {}
+        async with self._connect() as db:
+            for edge in edges:
+                source_node_id = node_key_to_id.get(edge.source_key)
+                target_node_id = node_key_to_id.get(edge.target_key)
+                if source_node_id is None or target_node_id is None:
+                    continue
+                edge_key_to_id[edge.edge_key] = await self._add_edge(
+                    db,
+                    edge,
+                    source_node_id,
+                    target_node_id,
+                    now,
+                )
+            await db.commit()
+        return edge_key_to_id
+
+    async def _add_edge(
+        self,
+        db: aiosqlite.Connection,
+        edge: GraphEdge,
+        source_node_id: int,
+        target_node_id: int,
+        now: str,
+    ) -> int:
+        # Exact key match first (same memory, same edge)
+        cursor = await db.execute(
+            "SELECT id FROM graph_edges WHERE edge_key = ?",
+            (edge.edge_key,),
+        )
+        row = await cursor.fetchone()
+        if row:
+            await db.execute(
+                """
+                UPDATE graph_edges
+                SET weight = ?, confidence = ?, status = ?, metadata = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    edge.weight,
+                    edge.confidence,
+                    edge.status,
+                    self._to_json(edge.metadata),
+                    now,
+                    row[0],
+                ),
+            )
+            return int(row[0])
+
+        # Cross-memory semantic merge: find same relation between same nodes.
+        semantic_cursor = await db.execute(
+            """
+            SELECT id, confidence, weight FROM graph_edges
+            WHERE source_node_id = ? AND target_node_id = ?
+              AND relation_type = ?
+            ORDER BY id ASC LIMIT 1
+            """,
+            (source_node_id, target_node_id, edge.relation_type),
+        )
+        semantic_row = await semantic_cursor.fetchone()
+
+        if semantic_row:
+            existing_id = int(semantic_row[0])
+            old_conf = float(semantic_row[1] or 0.8)
+            old_weight = float(semantic_row[2] or 1.0)
+            merged_confidence = old_conf * 0.7 + edge.confidence * 0.3
+            merged_weight = old_weight + edge.weight * 0.15
+            await db.execute(
+                """
+                UPDATE graph_edges
+                SET confidence = ?, weight = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (merged_confidence, merged_weight, now, existing_id),
+            )
+            return existing_id
+
+        cursor = await db.execute(
+            """
+            INSERT INTO graph_edges(
+                edge_key, source_node_id, target_node_id, relation_type,
+                source_memory_id, weight, confidence, status,
+                metadata, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(edge_key) DO UPDATE SET
+                weight = excluded.weight,
+                confidence = excluded.confidence,
+                status = excluded.status,
+                metadata = excluded.metadata,
+                updated_at = excluded.updated_at
+            """,
+            (
+                edge.edge_key,
+                source_node_id,
+                target_node_id,
+                edge.relation_type,
+                edge.source_memory_id,
+                edge.weight,
+                edge.confidence,
+                edge.status,
+                self._to_json(edge.metadata),
+                now,
+                now,
+            ),
+        )
+        cursor = await db.execute(
+            "SELECT id FROM graph_edges WHERE edge_key = ?",
+            (edge.edge_key,),
+        )
+        row = await cursor.fetchone()
+        return int(row[0])
+
+    async def add_entry(
+        self,
+        entry: GraphEntry,
+        node_key_to_id: dict[str, int],
+        edge_id: int | None = None,
+    ) -> int:
+        """Insert or update a searchable graph entry."""
+        now = self._now_iso()
+        async with self._connect() as db:
+            entry_id = await self._add_entry(db, entry, node_key_to_id, edge_id, now)
+            await db.commit()
+            return entry_id
+
+    async def add_entries(
+        self,
+        entries: list[GraphEntry],
+        node_key_to_id: dict[str, int],
+        edge_key_to_id: dict[str, int],
+    ) -> list[int]:
+        """Insert or update searchable graph entries in one transaction."""
+        if not entries:
+            return []
+
+        now = self._now_iso()
+        entry_ids: list[int] = []
+        async with self._connect() as db:
+            for entry in entries:
+                edge_id = None
+                if entry.relation_type and len(entry.node_keys) >= 2:
+                    edge_key = (
+                        f"{entry.node_keys[0]}|{entry.relation_type}|"
+                        f"{entry.node_keys[1]}|{entry.source_memory_id}"
+                    )
+                    edge_id = edge_key_to_id.get(edge_key)
+                entry_ids.append(
+                    await self._add_entry(db, entry, node_key_to_id, edge_id, now)
+                )
+            await db.commit()
+        return entry_ids
+
+    async def _add_entry(
+        self,
+        db: aiosqlite.Connection,
+        entry: GraphEntry,
+        node_key_to_id: dict[str, int],
+        edge_id: int | None,
+        now: str,
+    ) -> int:
+        cursor = await db.execute(
+            "SELECT id FROM graph_entries WHERE entry_key = ?",
+            (entry.entry_key,),
+        )
+        row = await cursor.fetchone()
+
+        if row:
+            entry_id = int(row[0])
+            await db.execute(
+                """
+                UPDATE graph_entries
+                SET session_id = ?, persona_id = ?, entry_type = ?, relation_type = ?,
+                    content = ?, metadata = ?, edge_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    entry.session_id,
+                    entry.persona_id,
+                    entry.entry_type,
+                    entry.relation_type,
+                    entry.content,
+                    self._to_json(entry.metadata),
+                    edge_id,
+                    now,
+                    entry_id,
+                ),
+            )
+            await db.execute(
+                "DELETE FROM livingmemory_graph_entries_fts WHERE entry_id = ?",
+                (entry_id,),
+            )
+            await db.execute(
+                "DELETE FROM graph_entry_nodes WHERE entry_id = ?",
+                (entry_id,),
+            )
+        else:
+            cursor = await db.execute(
+                """
+                INSERT INTO graph_entries(
+                    entry_key, source_memory_id, session_id, persona_id,
+                    entry_type, relation_type, content, metadata,
+                    edge_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.entry_key,
+                    entry.source_memory_id,
+                    entry.session_id,
+                    entry.persona_id,
+                    entry.entry_type,
+                    entry.relation_type,
+                    entry.content,
+                    self._to_json(entry.metadata),
+                    edge_id,
+                    now,
+                    now,
+                ),
+            )
+            entry_id = int(cursor.lastrowid)
+
+        await db.execute(
+            "INSERT INTO livingmemory_graph_entries_fts(entry_id, content) VALUES (?, ?)",
+            (entry_id, self._tokenize_cjk_text(entry.content)),
+        )
+        entry_node_rows = [
+            (entry_id, node_id)
+            for node_id in (
+                node_key_to_id.get(node_key) for node_key in entry.node_keys
+            )
+            if node_id is not None
+        ]
+        if entry_node_rows:
+            await db.executemany(
+                "INSERT OR IGNORE INTO graph_entry_nodes(entry_id, node_id) VALUES (?, ?)",
+                entry_node_rows,
+            )
+        return entry_id
+
+    async def update_entry_vector_doc_id(
+        self, entry_id: int, vector_doc_id: int
+    ) -> None:
+        """Persist the vector-store identifier for one graph entry."""
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE graph_entries SET vector_doc_id = ?, updated_at = ? WHERE id = ?",
+                (vector_doc_id, self._now_iso(), entry_id),
+            )
+            await db.commit()
+
+    async def update_entry_vector_doc_ids(
+        self,
+        entry_vector_doc_ids: dict[int, int],
+    ) -> None:
+        """Persist vector-store identifiers for graph entries in one transaction."""
+        if not entry_vector_doc_ids:
+            return
+
+        now = self._now_iso()
+        async with self._connect() as db:
+            await db.executemany(
+                "UPDATE graph_entries SET vector_doc_id = ?, updated_at = ? WHERE id = ?",
+                [
+                    (vector_doc_id, now, entry_id)
+                    for entry_id, vector_doc_id in entry_vector_doc_ids.items()
+                ],
+            )
+            await db.commit()
+
+    async def clear_all(self) -> list[int]:
+        """Clear every graph artifact and return referenced vector document IDs."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT DISTINCT vector_doc_id FROM graph_entries "
+                "WHERE vector_doc_id IS NOT NULL"
+            )
+            vector_doc_ids = [int(row[0]) for row in await cursor.fetchall()]
+            await db.execute("DELETE FROM livingmemory_graph_entries_fts")
+            await db.execute("DELETE FROM livingmemory_graph_nodes_bigram_fts")
+            await db.execute("DELETE FROM graph_entry_nodes")
+            await db.execute("DELETE FROM graph_entries")
+            await db.execute("DELETE FROM graph_edges")
+            await db.execute("DELETE FROM graph_nodes")
+            await db.commit()
+        return vector_doc_ids
+
+    async def replace_all_from(self, shadow_db_path: str) -> None:
+        """Atomically replace live graph tables from a fully built shadow DB."""
+        async with self._connect() as db:
+            await db.execute("PRAGMA foreign_keys = OFF")
+            await db.execute("ATTACH DATABASE ? AS shadow_graph", (shadow_db_path,))
+            try:
+                await db.execute("BEGIN IMMEDIATE")
+                await db.execute("DELETE FROM livingmemory_graph_entries_fts")
+                await db.execute("DELETE FROM livingmemory_graph_nodes_bigram_fts")
+                await db.execute("DELETE FROM graph_entry_nodes")
+                await db.execute("DELETE FROM graph_entries")
+                await db.execute("DELETE FROM graph_edges")
+                await db.execute("DELETE FROM graph_nodes")
+
+                await db.execute(
+                    """
+                    INSERT INTO graph_nodes(
+                        id, node_key, node_type, node_value, canonical_value,
+                        metadata, created_at, updated_at
+                    )
+                    SELECT id, node_key, node_type, node_value, canonical_value,
+                           metadata, created_at, updated_at
+                    FROM shadow_graph.graph_nodes
+                    """
+                )
+                await db.execute(
+                    """
+                    INSERT INTO graph_edges(
+                        id, edge_key, source_node_id, target_node_id,
+                        relation_type, source_memory_id, weight, confidence,
+                        status, metadata, created_at, updated_at
+                    )
+                    SELECT id, edge_key, source_node_id, target_node_id,
+                           relation_type, source_memory_id, weight, confidence,
+                           status, metadata, created_at, updated_at
+                    FROM shadow_graph.graph_edges
+                    """
+                )
+                await db.execute(
+                    """
+                    INSERT INTO graph_entries(
+                        id, entry_key, source_memory_id, session_id, persona_id,
+                        entry_type, relation_type, content, metadata, edge_id,
+                        vector_doc_id, created_at, updated_at
+                    )
+                    SELECT id, entry_key, source_memory_id, session_id, persona_id,
+                           entry_type, relation_type, content, metadata, edge_id,
+                           vector_doc_id, created_at, updated_at
+                    FROM shadow_graph.graph_entries
+                    """
+                )
+                await db.execute(
+                    """
+                    INSERT INTO graph_entry_nodes(entry_id, node_id)
+                    SELECT entry_id, node_id
+                    FROM shadow_graph.graph_entry_nodes
+                    """
+                )
+                await db.execute(
+                    """
+                    INSERT INTO livingmemory_graph_entries_fts(content, entry_id)
+                    SELECT content, entry_id
+                    FROM shadow_graph.livingmemory_graph_entries_fts
+                    """
+                )
+                cursor = await db.execute("SELECT id, canonical_value FROM graph_nodes")
+                await db.executemany(
+                    "INSERT INTO livingmemory_graph_nodes_bigram_fts(rowid, tokenized) "
+                    "VALUES (?, ?)",
+                    [
+                        (int(node_id), self._tokenize_cjk_text(canonical_value))
+                        for node_id, canonical_value in await cursor.fetchall()
+                    ],
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+            finally:
+                await db.execute("DETACH DATABASE shadow_graph")
+
+    async def delete_memory(self, source_memory_id: int) -> list[int]:
+        """Delete graph artifacts belonging to one source memory."""
+        async with self._connect() as db:
+            vector_doc_ids, candidate_node_ids = await self._delete_memory_rows(
+                db, source_memory_id
+            )
+            await self._delete_orphan_nodes(db, candidate_node_ids)
+            await db.commit()
+        return vector_doc_ids
+
+    async def _delete_memory_rows(
+        self, db: aiosqlite.Connection, source_memory_id: int
+    ) -> tuple[list[int], set[int]]:
+        """Delete one memory's entries/edges without committing or pruning nodes."""
+        cursor = await db.execute(
+            "SELECT id, vector_doc_id FROM graph_entries WHERE source_memory_id = ?",
+            (source_memory_id,),
+        )
+        rows = await cursor.fetchall()
+        entry_ids = [int(row[0]) for row in rows]
+        vector_doc_ids = [int(row[1]) for row in rows if row[1] is not None]
+        candidate_node_ids = await self._memory_node_ids(
+            db, source_memory_id, entry_ids
+        )
+
+        for entry_batch in self._chunked(entry_ids, self._SQLITE_BATCH_SIZE):
+            entry_placeholders = ",".join("?" for _ in entry_batch)
+            await db.execute(
+                f"DELETE FROM livingmemory_graph_entries_fts WHERE entry_id IN ({entry_placeholders})",
+                entry_batch,
+            )
+            await db.execute(
+                f"DELETE FROM graph_entry_nodes WHERE entry_id IN ({entry_placeholders})",
+                entry_batch,
+            )
+            await db.execute(
+                f"DELETE FROM graph_entries WHERE id IN ({entry_placeholders})",
+                entry_batch,
+            )
+
+        await db.execute(
+            "DELETE FROM graph_edges WHERE source_memory_id = ?",
+            (source_memory_id,),
+        )
+        return vector_doc_ids, candidate_node_ids
+
+    async def store_graph_structure(
+        self,
+        nodes: list[GraphNode],
+        edges: list[GraphEdge],
+        entries: list[GraphEntry],
+    ) -> list[int]:
+        """Upsert one memory's nodes, edges and entries in a single transaction."""
+        async with self._connect() as db:
+            entry_ids = await self._write_structure_rows(
+                db, nodes, edges, entries, self._now_iso()
+            )
+            await db.commit()
+        return entry_ids
+
+    async def replace_memory_graph(
+        self,
+        source_memory_id: int,
+        nodes: list[GraphNode],
+        edges: list[GraphEdge],
+        entries: list[GraphEntry],
+    ) -> tuple[list[int], list[int]]:
+        """Replace one memory's graph artifacts in a single transaction.
+
+        旧图数据、孤儿节点清理与新图写入合并为一次提交，写一条记忆不再为
+        节点/边/入口/删除各开一次连接。旧向量 id 返回给调用方，在 SQL 提交后
+        由 FAISS 侧删除，避免把网络型 embedding 调用留在写事务里。
+
+        Returns:
+            (removed_vector_doc_ids, entry_ids) 二元组.
+        """
+        async with self._connect() as db:
+            removed_vector_doc_ids, candidate_node_ids = await self._delete_memory_rows(
+                db, source_memory_id
+            )
+            entry_ids = await self._write_structure_rows(
+                db, nodes, edges, entries, self._now_iso()
+            )
+            await self._delete_orphan_nodes(db, candidate_node_ids)
+            await db.commit()
+        return removed_vector_doc_ids, entry_ids
+
+    async def _write_structure_rows(
+        self,
+        db: aiosqlite.Connection,
+        nodes: list[GraphNode],
+        edges: list[GraphEdge],
+        entries: list[GraphEntry],
+        now: str,
+    ) -> list[int]:
+        """Write nodes, edges and entries through an existing connection."""
+        node_key_to_id: dict[str, int] = {}
+        edge_key_to_id: dict[str, int] = {}
+        entry_ids: list[int] = []
+
+        for node in nodes:
+            node_key_to_id[node.node_key] = await self._upsert_node(db, node, now)
+
+        for edge in edges:
+            source_node_id = node_key_to_id.get(edge.source_key)
+            target_node_id = node_key_to_id.get(edge.target_key)
+            if source_node_id is None or target_node_id is None:
+                continue
+            edge_key_to_id[edge.edge_key] = await self._add_edge(
+                db, edge, source_node_id, target_node_id, now
+            )
+
+        for entry in entries:
+            edge_id = None
+            if entry.relation_type and len(entry.node_keys) >= 2:
+                edge_key = (
+                    f"{entry.node_keys[0]}|{entry.relation_type}|"
+                    f"{entry.node_keys[1]}|{entry.source_memory_id}"
+                )
+                edge_id = edge_key_to_id.get(edge_key)
+            entry_ids.append(
+                await self._add_entry(db, entry, node_key_to_id, edge_id, now)
+            )
+        return entry_ids
+
+    async def batch_delete_memories(
+        self, source_memory_ids: list[int]
+    ) -> dict[int, list[int]]:
+        """Batch delete graph artifacts for multiple source memories."""
+        result: dict[int, list[int]] = {}
+        if not source_memory_ids:
+            return result
+
+        normalized_ids = sorted({int(item) for item in source_memory_ids})
+        candidate_node_ids: set[int] = set()
+        async with self._connect() as db:
+            for batch in self._chunked(normalized_ids, self._SQLITE_BATCH_SIZE):
+                memory_placeholders = ",".join("?" * len(batch))
+
+                cursor = await db.execute(
+                    f"""
+                    SELECT id, source_memory_id, vector_doc_id
+                    FROM graph_entries
+                    WHERE source_memory_id IN ({memory_placeholders})
+                    """,
+                    batch,
+                )
+                rows = await cursor.fetchall()
+                entry_ids: list[int] = []
+                for row in rows:
+                    entry_id = int(row[0])
+                    memory_id = int(row[1])
+                    vector_doc_id = row[2]
+                    entry_ids.append(entry_id)
+                    if vector_doc_id is not None:
+                        result.setdefault(memory_id, []).append(int(vector_doc_id))
+
+                entry_node_ids = await self._entry_node_ids(db, entry_ids)
+                candidate_node_ids.update(entry_node_ids)
+
+                for entry_batch in self._chunked(entry_ids, self._SQLITE_BATCH_SIZE):
+                    entry_placeholders = ",".join("?" * len(entry_batch))
+                    await db.execute(
+                        f"DELETE FROM livingmemory_graph_entries_fts WHERE entry_id IN ({entry_placeholders})",
+                        entry_batch,
+                    )
+                    await db.execute(
+                        f"DELETE FROM graph_entry_nodes WHERE entry_id IN ({entry_placeholders})",
+                        entry_batch,
+                    )
+                    await db.execute(
+                        f"DELETE FROM graph_entries WHERE id IN ({entry_placeholders})",
+                        entry_batch,
+                    )
+
+                cursor = await db.execute(
+                    f"""
+                    SELECT source_node_id, target_node_id
+                    FROM graph_edges
+                    WHERE source_memory_id IN ({memory_placeholders})
+                    """,
+                    batch,
+                )
+                for source_node_id, target_node_id in await cursor.fetchall():
+                    candidate_node_ids.add(int(source_node_id))
+                    candidate_node_ids.add(int(target_node_id))
+                await db.execute(
+                    f"DELETE FROM graph_edges WHERE source_memory_id IN ({memory_placeholders})",
+                    batch,
+                )
+
+            await self._delete_orphan_nodes(db, candidate_node_ids)
+            await db.commit()
+        return result
+
+    async def _memory_node_ids(
+        self,
+        db: aiosqlite.Connection,
+        source_memory_id: int,
+        entry_ids: list[int],
+    ) -> set[int]:
+        """Collect nodes referenced by one memory's entries and edges."""
+        node_ids = await self._entry_node_ids(db, entry_ids)
+        cursor = await db.execute(
+            "SELECT source_node_id, target_node_id FROM graph_edges WHERE source_memory_id = ?",
+            (source_memory_id,),
+        )
+        for source_node_id, target_node_id in await cursor.fetchall():
+            node_ids.add(int(source_node_id))
+            node_ids.add(int(target_node_id))
+        return node_ids
+
+    async def _entry_node_ids(
+        self, db: aiosqlite.Connection, entry_ids: list[int]
+    ) -> set[int]:
+        """Collect node ids linked to the given entries."""
+        node_ids: set[int] = set()
+        for entry_batch in self._chunked(entry_ids, self._SQLITE_BATCH_SIZE):
+            placeholders = ",".join("?" * len(entry_batch))
+            cursor = await db.execute(
+                f"SELECT DISTINCT node_id FROM graph_entry_nodes "
+                f"WHERE entry_id IN ({placeholders})",
+                entry_batch,
+            )
+            node_ids.update(int(row[0]) for row in await cursor.fetchall())
+        return node_ids
+
+    async def _delete_orphan_nodes(
+        self, db: aiosqlite.Connection, node_ids: set[int]
+    ) -> None:
+        """Delete the given nodes only when no edge or entry references them."""
+        for batch in self._chunked(sorted(node_ids), self._SQLITE_BATCH_SIZE):
+            placeholders = ",".join("?" for _ in batch)
+            orphan_condition = f"""
+                id IN ({placeholders})
+                  AND NOT EXISTS (
+                      SELECT 1 FROM graph_edges WHERE source_node_id = graph_nodes.id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM graph_edges WHERE target_node_id = graph_nodes.id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM graph_entry_nodes WHERE node_id = graph_nodes.id
+                  )
+            """
+            cursor = await db.execute(
+                f"SELECT id FROM graph_nodes WHERE {orphan_condition}", batch
+            )
+            orphan_ids = [int(row[0]) for row in await cursor.fetchall()]
+            if not orphan_ids:
+                continue
+            orphan_placeholders = ",".join("?" for _ in orphan_ids)
+            await db.execute(
+                "DELETE FROM livingmemory_graph_nodes_bigram_fts "
+                f"WHERE rowid IN ({orphan_placeholders})",
+                orphan_ids,
+            )
+            await db.execute(
+                f"DELETE FROM graph_nodes WHERE id IN ({orphan_placeholders})",
+                orphan_ids,
+            )
