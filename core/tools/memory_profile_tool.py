@@ -124,8 +124,13 @@ class UpdateUserProfileTool(FunctionTool[AstrAgentContext]):
                     return _json_result(
                         {"updated": False, "error": "memory scope is unavailable"}
                     )
-                # 档案属于写入链路：始终使用真实人格，与检索开关无关（#438）。
-                persona_id = access.persona_id
+                # 已移除人格级别隔离，用户档案统一按对话线 (conversation_id) 隔离
+                from ..utils import get_conversation_id
+                from ..utils.card_studio_bridge import conversation_profile_scope
+
+                current_cid = await get_conversation_id(self.context, event)
+                profile_scope = conversation_profile_scope(access.scope, current_cid)
+                persona_id = None
 
                 updates = normalize_profile_updates(
                     [
@@ -147,7 +152,7 @@ class UpdateUserProfileTool(FunctionTool[AstrAgentContext]):
                         }
                     )
                 result = await manager.apply_updates(
-                    access.scope,
+                    profile_scope,
                     persona_id,
                     updates,
                     evidence_memory_ids=list(evidence or []),
@@ -158,7 +163,7 @@ class UpdateUserProfileTool(FunctionTool[AstrAgentContext]):
                         "updated": bool(result.get("applied")),
                         "pending": int(result.get("pending", 0)),
                         "version": result.get("version"),
-                        "scope": access.scope,
+                        "scope": profile_scope,
                         "persona_id": persona_id,
                     }
                 )

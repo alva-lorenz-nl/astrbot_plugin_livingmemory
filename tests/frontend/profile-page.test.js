@@ -154,8 +154,12 @@ test("renders profile list, editable sections and pending candidates", async () 
   try {
     await page.fetch();
 
+    const gridHtml = elements["profile-container"].innerHTML;
+    assert.match(gridHtml, /profile-grid/, "默认应渲染卡片网格总览");
+    assert.match(gridHtml, /data-profile-id="1"/, "应渲染档案卡片项");
+    await page.loadDetail(1);
     const html = elements["profile-container"].innerHTML;
-    assert.match(html, /data-profile-id="1"/, "应渲染档案列表项");
+    assert.match(html, /data-profile-action="back-to-list"/, "详情页应有返回列表按钮");
     assert.match(html, /data-profile-section="basic"/);
     assert.match(html, /profile\.sectionBasic/);
     assert.match(html, /data-profile-key="name"/);
@@ -176,6 +180,7 @@ test("editing marks the page dirty and saving POSTs the whole profile", async ()
   const { page, elements, calls } = setup();
   try {
     await page.fetch();
+    await page.loadDetail(1);
     assert.equal(page.isDirty(), false);
 
     page.setDraftValue("basic", "name", "Bob");
@@ -207,6 +212,7 @@ test("preference entries can be added, renamed and removed in the draft", async 
   const { page } = setup();
   try {
     await page.fetch();
+    await page.loadDetail(1);
     page.addDraftEntry("preferences");
     assert.equal(page.isDirty(), true);
     assert.ok(Object.prototype.hasOwnProperty.call(page.draft.preferences, "field_1"));
@@ -227,6 +233,7 @@ test("history loads versions and shows the selected snapshot read-only", async (
   const { page, elements, calls } = setup();
   try {
     await page.fetch();
+    await page.loadDetail(1);
     await page.openHistory();
 
     const historyCall = calls.find((call) => call.path === "profiles/history");
@@ -254,6 +261,7 @@ test("pending candidates can be accepted or rejected with their index", async ()
   const { page, calls } = setup();
   try {
     await page.fetch();
+    await page.loadDetail(1);
     const pendingCall = calls.find(
       (call) => call.method === "GET" && call.path === "profiles/pending"
     );
@@ -292,6 +300,7 @@ test("delete asks for confirmation and only deletes when confirmed", async () =>
   const { page, calls } = setup();
   try {
     await page.fetch();
+    await page.loadDetail(1);
 
     page._confirmDelete = async () => false;
     await page.deleteProfile();

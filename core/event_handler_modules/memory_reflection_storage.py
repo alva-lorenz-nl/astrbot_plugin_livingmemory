@@ -330,8 +330,34 @@ class MemoryReflectionStorageMixin:
                     return False
 
                 try:
+                    from ..utils.card_studio_bridge import is_realtime_disabled_by_card_studio
+
+                    _msg_cids = {
+                        getattr(m, "conversation_id", None)
+                        for m in history_messages
+                        if getattr(m, "conversation_id", None)
+                    }
+                    _target_cid = (
+                        next(iter(_msg_cids))
+                        if len(_msg_cids) == 1
+                        else (
+                            getattr(history_messages[-1], "conversation_id", None)
+                            if len(_msg_cids) > 1
+                            else None
+                        )
+                    )
+                    if not _target_cid:
+                        try:
+                            _cm = getattr(getattr(self, "context", None), "conversation_manager", None)
+                            if _cm is not None and hasattr(_cm, "get_curr_conversation_id"):
+                                _target_cid = await _cm.get_curr_conversation_id(session_id)
+                        except Exception:
+                            _target_cid = None
+                    hide_real_time = is_realtime_disabled_by_card_studio(
+                        getattr(self, "context", None), session_id, _target_cid
+                    )
                     logger.info(
-                        f"[{session_id}] 调用 MemoryProcessor 处理 {len(history_messages)} 条消息"
+                        f"[{session_id}] 调用 MemoryProcessor 处理 {len(history_messages)} 条消息 (hide_real_time={hide_real_time})"
                     )
                     (
                         content,
@@ -341,6 +367,7 @@ class MemoryReflectionStorageMixin:
                         messages=history_messages,
                         is_group_chat=is_group_chat,
                         persona_id=persona_id,
+                        hide_real_time=hide_real_time,
                     )
 
                     atoms = self.memory_processor.classify_atoms_from_metadata(
@@ -480,10 +507,15 @@ class MemoryReflectionStorageMixin:
                 if not committed and memory_id is not None and memory_created:
                     await self._compensate_rolled_back_memory(session_id, memory_id)
                 if committed and memory_id is not None:
+                    from ..utils.card_studio_bridge import conversation_profile_scope
+
+                    profile_scope = conversation_profile_scope(
+                        memory_scope, metadata.get("conversation_id")
+                    )
                     await self._apply_profile_updates(
                         session_id,
-                        memory_scope,
-                        persona_id,
+                        profile_scope,
+                        None,
                         profile_updates,
                         memory_id,
                     )

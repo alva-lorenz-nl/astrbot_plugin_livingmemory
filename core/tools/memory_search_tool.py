@@ -124,7 +124,7 @@ class MemorySearchTool(FunctionTool[AstrAgentContext]):
                 )
                 # 检索过滤只看 recall_persona_id：关闭人格过滤时它为空，
                 # 但 access.persona_id 仍保留真实人格供写入使用（#438）。
-                recall_persona_id = access.recall_persona_id
+                recall_persona_id = None
 
                 default_k = int(self.config_manager.get("recall_engine.top_k", 5))
                 max_k = int(self.config_manager.get("recall_engine.max_k", 10))

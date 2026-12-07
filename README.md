@@ -17,8 +17,12 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-52675c?style=flat-square" alt="AGPL-3.0"></a>
 </p>
 
-> **本地改版提示**：本仓库是 `alva-lorenz-nl/astrbot_plugin_livingmemory` 的对话线隔离改版，
-> 插件源已指向本仓库，一键更新不会拉回上游原版。升级、合并上游与注意事项见 [docs/local-fork.md](docs/local-fork.md)。
+> **本地改版提示（`2.16.0-alva`）**：本仓库是 `alva-lorenz-nl/astrbot_plugin_livingmemory` 的对话线隔离改版，插件源已指向本仓库，一键更新不会拉回上游原版。升级、合并上游与注意事项见 [docs/local-fork.md](docs/local-fork.md)。
+>
+> **改版核心特性**：
+> - **全链路对话线（`conversation_id`）隔离**：移除原生人格级别隔离，记忆召回、检索工具与用户档案统一按对话线隔离，支持同对话线内自由换卡（如成年卡/小朋友卡）且记忆不断档。
+> - **角色卡积木工坊（`astrbot_plugin_card_studio`）无侵入软联动**：检测到当前对话线开启沉浸剧情 RP（关闭现实时间）时，记忆总结与召回自动隐藏现实日期；未安装工坊或日常陪伴模式自动回退原生行为。
+> - **用户档案 WebUI 增强**：支持按对话线 ID 与关键词检索、为每份档案设置后台备注标题（不注入 Prompt）、修复 Unix 时间戳显示，改为小方块卡片总览 + 点击进入全宽详情页，并优化偏好列表为全宽纯文本多行编辑。
 
 ## 让对话留下有用的记忆
 

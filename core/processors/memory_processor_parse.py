@@ -418,7 +418,7 @@ def build_storage_format(
     return content, metadata
 
 
-def format_conversation(messages: list[Message]) -> str:
+def format_conversation(messages: list[Message], include_time: bool = True) -> str:
     """
     格式化对话历史为文本
 
@@ -438,7 +438,7 @@ def format_conversation(messages: list[Message]) -> str:
         )
 
         content_text = message_content_to_text(msg.content)
-        sender_info = format_sender_info(msg)
+        sender_info = format_sender_info(msg, include_time=include_time)
         formatted_line = f"{sender_info} {content_text}".rstrip()
         formatted_lines.append(formatted_line)
         if msg.group_id:
@@ -489,10 +489,14 @@ def extract_participant_identities(
     return list(identities.values())
 
 
-def format_sender_info(msg: Message) -> str:
-    time_str = datetime.fromtimestamp(msg.timestamp).strftime("%Y-%m-%d %H:%M:%S")
+def format_sender_info(msg: Message, include_time: bool = True) -> str:
     display_name = msg.sender_name if msg.sender_name else msg.sender_id or "未知"
     is_bot = msg.metadata.get("is_bot_message", False) or msg.role == "assistant"
+    if not include_time:
+        if is_bot:
+            return f"[Bot: {display_name} | ID: {msg.sender_id}]"
+        return f"[{display_name} | ID: {msg.sender_id}]"
+    time_str = datetime.fromtimestamp(msg.timestamp).strftime("%Y-%m-%d %H:%M:%S")
     if is_bot:
         return f"[Bot: {display_name} | ID: {msg.sender_id} | {time_str}]"
     return f"[{display_name} | ID: {msg.sender_id} | {time_str}]"

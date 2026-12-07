@@ -77,7 +77,7 @@ def _participant_identity_label(identity: Any) -> str:
     return f"{display_name}#{sender_id[-4:]}"
 
 
-def _memory_metadata_rows(metadata: dict, markers: tuple[str, ...]) -> list[str]:
+def _memory_metadata_rows(metadata: dict, markers: tuple[str, ...], hide_real_time: bool = False) -> list[str]:
     """构建记忆条目的元数据描述行（Participants/Key facts/Source time）。
 
     Topics 与摘要正文重复，已折叠进条目头单行；这里只保留检索相关的
@@ -114,7 +114,7 @@ def _memory_metadata_rows(metadata: dict, markers: tuple[str, ...]) -> list[str]
         if facts_str:
             rows.append(f"Key facts: {_compact_injection_text(facts_str, markers)}")
 
-    time_tags = metadata.get("time_tags", [])
+    time_tags = [] if hide_real_time else metadata.get("time_tags", [])
     if time_tags and isinstance(time_tags, list):
         tags_str = " - ".join(str(value) for value in time_tags if value)
         if tags_str:
@@ -160,6 +160,7 @@ def format_memories_for_injection(
     *,
     max_chars: int = 3000,
     private_notice: str | None = None,
+    hide_real_time: bool = False,
 ) -> str:
     """
     将检索到的记忆列表格式化为单个字符串，以便注入到 System Prompt。
@@ -223,9 +224,9 @@ def format_memories_for_injection(
                 importance = metadata.get("importance", 0.5)
                 interaction_type = metadata.get("interaction_type", "Unknown")
 
-            # 格式化时间戳
+            # 格式化时间戳（RP 独立时间线模式下仅隐藏展示，保留数据库 create_time 供衰减使用）
             time_str = ""
-            if timestamp:
+            if timestamp and not hide_real_time:
                 try:
                     dt = datetime.fromtimestamp(validate_timestamp(timestamp))
                     time_str = dt.strftime("%Y-%m-%d %H:%M")
@@ -246,7 +247,7 @@ def format_memories_for_injection(
             entry_parts = [" · ".join(head_parts)]
 
             # 添加元数据信息（Participants/Key facts/Source time）
-            metadata_parts = _memory_metadata_rows(metadata, markers)
+            metadata_parts = _memory_metadata_rows(metadata, markers, hide_real_time=hide_real_time)
 
             # 组装元数据行
             if metadata_parts:

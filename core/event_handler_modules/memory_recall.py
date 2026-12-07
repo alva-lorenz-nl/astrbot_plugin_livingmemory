@@ -197,7 +197,8 @@ class MemoryRecall:
                 )
                 recall_session_id = recall_access.scope
                 # 检索过滤受 use_persona_filtering 控制；写入/档案仍用真实人格。
-                recall_persona_id = recall_access.recall_persona_id
+                # 已移除人格级别隔离，统一按对话线 (conversation_id) 隔离（同线换人设卡记忆不断档）
+                recall_persona_id = None
 
                 # 使用原始用户输入作为召回关键字
                 query_for_search = actual_query
@@ -296,8 +297,13 @@ class MemoryRecall:
                         recalled_memories = []
                 # 用户档案是固定短块：不占 top_k 名额，只计入追加的注入字符预算。
                 # 档案按人格分区存储，读取用真实人格，不受检索开关影响（#438）。
+                from ..utils.card_studio_bridge import conversation_profile_scope
+
+                profile_scope = conversation_profile_scope(
+                    recall_session_id, current_cid
+                )
                 profile_text = await self._load_profile_injection_text(
-                    recall_session_id, recall_access.persona_id
+                    profile_scope, None
                 )
 
                 memory_str = ""
@@ -345,9 +351,17 @@ class MemoryRecall:
                         )
 
                     try:
+                        from ..utils.card_studio_bridge import is_realtime_disabled_by_card_studio
+
+                        hide_real_time = is_realtime_disabled_by_card_studio(
+                            getattr(self, "context", None),
+                            session_id,
+                            current_cid,
+                        )
                         memory_str = format_memories_for_injection(
                             memory_list,
                             private_notice=self._private_memory_notice(),
+                            hide_real_time=hide_real_time,
                         )
                     except asyncio.CancelledError:
                         raise

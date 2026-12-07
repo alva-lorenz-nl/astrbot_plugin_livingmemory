@@ -17,6 +17,7 @@ from ..base.usage_metrics import record_llm_usage
 from ..models.conversation_models import Message
 from ..models.memory_atom import MemoryAtom
 from .atom_classifier import classify_atoms
+from ..utils.card_studio_bridge import RP_TIMELINE_DATE_PLACEHOLDER
 from .memory_processor_parse import (
     apply_source_time_tags,
     build_storage_format,
@@ -402,7 +403,9 @@ class MemoryProcessor:
 {"summary": "摘要", "topics": ["主题"], "key_facts": ["事实"], "participants": ["参与者"], "sentiment": "neutral", "importance": 0.5}
 """
 
-    async def _build_system_prompt_with_persona(self, persona_id: str | None) -> str:
+    async def _build_system_prompt_with_persona(
+        self, persona_id: str | None, hide_real_time: bool = False
+    ) -> str:
         """
         构建包含人格提示的 system_prompt
 
@@ -412,7 +415,11 @@ class MemoryProcessor:
         Returns:
             str: 包含人格提示的 system_prompt
         """
-        current_date = datetime.now().strftime("%Y-%m-%d %H:%M")
+        current_date = (
+            RP_TIMELINE_DATE_PLACEHOLDER
+            if hide_real_time
+            else datetime.now().strftime("%Y-%m-%d %H:%M")
+        )
 
         # 尝试从 PromptManager 获取基础 system prompt
         try:
@@ -720,6 +727,7 @@ class MemoryProcessor:
         messages: list[Message],
         is_group_chat: bool = False,
         persona_id: str | None = None,
+        hide_real_time: bool = False,
     ) -> tuple[str, dict[str, Any], float]:
         """
         处理对话历史,生成结构化记忆
@@ -745,11 +753,15 @@ class MemoryProcessor:
             raise ValueError("消息列表不能为空")
 
         # 1. 格式化对话历史
-        conversation_text = self._format_conversation(messages)
+        conversation_text = self._format_conversation(messages, include_time=not hide_real_time)
 
         # 2. 选择合适的提示词模板（每次从 PromptManager 读取，确保 WebUI 保存后立即生效）
         # 使用 replace 而非 format，避免对话内容中的大括号导致解析错误
-        current_date = datetime.now().strftime("%Y-%m-%d %H:%M")
+        current_date = (
+            RP_TIMELINE_DATE_PLACEHOLDER
+            if hide_real_time
+            else datetime.now().strftime("%Y-%m-%d %H:%M")
+        )
         prompt = (
             self._get_chat_prompt(is_group_chat)
             .replace("{conversation}", conversation_text)
@@ -768,7 +780,7 @@ class MemoryProcessor:
             )
 
             # 构建 system_prompt，嵌入人格提示
-            system_prompt = await self._build_system_prompt_with_persona(persona_id)
+            system_prompt = await self._build_system_prompt_with_persona(persona_id, hide_real_time=hide_real_time)
             logger.debug(f"[MemoryProcessor] System Prompt: {system_prompt[:200]}...")
 
             llm_response_text = await self._call_llm_with_retry(
@@ -821,7 +833,7 @@ class MemoryProcessor:
                 content,
                 metadata,
                 messages,
-                self.config.get("include_source_time_tags", True),
+                False if hide_real_time else self.config.get("include_source_time_tags", True),
             )
             # 将质量标记写入 metadata
             metadata["summary_quality"] = "normal"
@@ -844,7 +856,7 @@ class MemoryProcessor:
             # 不再降级处理，直接向上抛出异常，由调用方处理重试逻辑
             raise
 
-    def _format_conversation(self, messages: list[Message]) -> str:
+    def _format_conversation(self, messages: list[Message], include_time: bool = True) -> str:
         """
         格式化对话历史为文本
 
@@ -854,7 +866,7 @@ class MemoryProcessor:
         Returns:
             格式化后的对话文本
         """
-        return format_conversation(messages)
+        return format_conversation(messages, include_time=include_time)
 
     @staticmethod
     def _extract_participant_identities(

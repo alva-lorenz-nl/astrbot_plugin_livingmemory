@@ -7,6 +7,32 @@
 
 ## [Unreleased]
 
+## [2.16.0-alva] - 2026-12-07
+
+2.16.0-alva 是 `alva-lorenz-nl` 本地分支的对话线隔离与角色卡联调升级版：全面移除原生人格级别隔离、统一改为 `conversation_id` 对话线隔离，新增与角色卡积木工坊（`astrbot_plugin_card_studio`）的 RP 现实时间无侵入软联动，并重构优化了用户档案 WebUI 的检索、标题备注、时间显示与列表编辑体验。
+
+### 新功能
+
+- **与角色卡积木工坊（`astrbot_plugin_card_studio`）软联动**：新增 `core/utils/card_studio_bridge.py`，当当前对话线绑定了工坊托管角色卡且聊天模式关闭了现实时间感知（如沉浸剧情 RP 模式）时，记忆总结、反思提取与召回注入会自动隐藏现实公历日期与现实相对时间表述，改用架空剧情时间线提示，避免现实日期污染剧情；数据库内部时间戳与记忆衰减逻辑保持不变。未安装工坊、未绑定托管卡或处于日常陪伴模式时自动回退原生逻辑，完全零侵入。
+- **全面改为对话线（`conversation_id`）隔离**：移除记忆召回、Agent 记忆检索工具及用户档案读写中的原生 `persona_id` 人格级别隔离，统一按对话线隔离。同一对话线内可随时切换不同角色卡（如成年卡与小朋友卡），历史记忆与用户档案无缝延续；不同对话线之间严格隔离。
+- **用户档案按对话线免迁移隔离**：通过给 `memory_profiles.scope` 追加 `::conv:<conversation_id>` 后缀实现按对话线隔离，无需修改 SQLite 表结构。
+- **用户档案 WebUI 对话线检索与自定义备注标题**：
+  - 档案页顶部新增「标题 / 关键词」与「对话线 ID」筛选框（支持自动补全与回车检索），列表卡片展示对话线与会话标签。
+  - 支持在后台为每份用户档案填写方便记忆和检索的「备注标题」（保存于档案元数据 `_display_title`，不会注入给大模型）。
+
+### 优化与修复
+
+- **修复用户档案「更新于」时间显示**：将档案列表、详情、待确认候选及历史版本中原本直接显示的原始 Unix 时间戳（如 `1796398018.910799`）统一格式化为可读本地时间 `YYYY-MM-DD HH:mm`。
+- **用户档案页改为卡片网格总览 + 全宽详情页**：默认以响应式小方块卡片展示全部档案（含备注标题、对话线标签、内容预览与更新时间），点击卡片再进入全宽详情编辑页，顶部提供「← 返回档案列表」按钮，手机端与桌面端排版更舒展。
+- **优化用户档案偏好字段排版与列表格式**：将原本在窄屏下被挤压成竖条的 `["..."]` JSON 数组框改为上下结构的全宽纯文本多行编辑框（每行一条，保存时自动整理为列表），移动端与桌面端阅读和编辑均更直观。
+
+### 升级与数据兼容说明
+
+1. **旧的长期记忆**：数据库内已有记忆原样保留；移除人格过滤后，同一对话线内以前使用不同人格留下的旧记忆可直接互通召回。
+2. **旧的用户档案**：旧档案（无 `::conv:` 后缀）仍安全保留在数据库与后台列表中，不会删除或报错；各对话线在后续对话中会各自建立干净的对话线独立档案。
+3. 更新覆盖插件并重启 AstrBot 后，强刷一次 Dashboard 页面即可加载新版用户档案界面。
+
+
 ## [2.15.0] - 2026-11-23
 
 2.15.0 新增空闲补总结阈值配置、SQLite 三库空闲页回收与 `/lmem diag compact`、孤儿图向量管理员只读预览 `/lmem diag orphans`，并改进事务化备份与群聊捕获热路径并发性能。[#447](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/pull/447) [#449](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/pull/449) [#476](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/pull/476) [#477](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/pull/477) [#491](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/pull/491)

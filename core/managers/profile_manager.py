@@ -26,6 +26,7 @@ from typing import Any
 from astrbot.api import logger
 
 from ..utils.json_utils import safe_json_dict
+from ..utils.card_studio_bridge import split_profile_scope
 from ..utils.number_utils import clamp_float
 
 PROFILE_SECTIONS: tuple[str, ...] = (
@@ -37,6 +38,8 @@ PROFILE_SECTIONS: tuple[str, ...] = (
 LIST_PROFILE_SECTIONS: frozenset[str] = frozenset({"preferences", "task_preferences"})
 PROFILE_OPERATIONS: tuple[str, ...] = ("set", "append", "remove")
 
+PROFILE_TITLE_KEY = "_display_title"
+MAX_TITLE_CHARS = 80
 MAX_FIELD_CHARS = 40
 MAX_VALUE_CHARS = 200
 
@@ -67,6 +70,14 @@ def normalize_field_name(value: Any) -> str | None:
             continue
         if not ("\u4e00" <= char <= "\u9fff"):
             return None
+    return text
+
+
+def normalize_display_title(value: Any) -> str:
+    """Compact an optional admin-defined display title for a profile card."""
+    text = " ".join(str(value or "").split()).strip()
+    if len(text) > MAX_TITLE_CHARS:
+        text = text[: MAX_TITLE_CHARS - 1].rstrip() + "…"
     return text
 
 
@@ -120,6 +131,12 @@ def normalize_profile_json(value: Any) -> dict[str, dict[str, Any]]:
                 text = normalize_value(raw_value)
                 if text:
                     profile[section][field] = text
+    raw_title = value.get(PROFILE_TITLE_KEY)
+    if raw_title is None:
+        raw_title = value.get("display_title")
+    title = normalize_display_title(raw_title)
+    if title:
+        profile[PROFILE_TITLE_KEY] = title
     return profile
 
 
@@ -245,17 +262,19 @@ class ProfileManager:
         return self._row_to_profile(row) if row else None
 
     async def list_profiles(
-        self, scope: str | None = None, persona_id: str | None = None
+        self,
+        scope: str | None = None,
+        persona_id: str | None = None,
+        *,
+        conversation_id: str | None = None,
+        keyword: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List profiles, optionally filtered by scope/persona."""
+        """List profiles, optionally filtered by scope/persona/conversation_id/keyword."""
         if self.engine.db_connection is None:
             return []
         conditions: list[str] = []
         params: list[Any] = []
         scope_text = str(scope or "").strip()
-        if scope_text:
-            conditions.append("scope = ?")
-            params.append(scope_text)
         if persona_id is not None:
             conditions.append("COALESCE(persona_id, '') = ?")
             params.append(str(persona_id))
@@ -265,7 +284,37 @@ class ProfileManager:
             tuple(params),
         )
         rows = await cursor.fetchall()
-        return [self._row_to_profile(row) for row in rows]
+        items = [self._row_to_profile(row) for row in rows]
+
+        if scope_text:
+            scope_low = scope_text.lower()
+            items = [
+                item
+                for item in items
+                if item["scope"] == scope_text
+                or item["base_scope"] == scope_text
+                or scope_low in item["scope"].lower()
+                or scope_low in item["base_scope"].lower()
+            ]
+        conv_text = str(conversation_id or "").strip().lower()
+        if conv_text:
+            items = [
+                item
+                for item in items
+                if conv_text in str(item.get("conversation_id") or "").lower()
+            ]
+        kw_text = str(keyword or "").strip().lower()
+        if kw_text:
+            items = [
+                item
+                for item in items
+                if kw_text in str(item.get("display_title") or "").lower()
+                or kw_text in str(item.get("conversation_id") or "").lower()
+                or kw_text in str(item.get("base_scope") or "").lower()
+                or kw_text in str(item.get("scope") or "").lower()
+                or kw_text in str(item.get("persona_id") or "").lower()
+            ]
+        return items
 
     async def get_history(
         self, profile_id: int, limit: int | None = None
@@ -847,12 +896,20 @@ class ProfileManager:
 
     @staticmethod
     def _row_to_profile(row: Any) -> dict[str, Any]:
+        raw_scope = str(row["scope"])
+        base_scope, conversation_id = split_profile_scope(raw_scope)
+        profile_doc = ProfileManager._parse_profile_json(row["profile_json"])
+        pending_list = ProfileManager._parse_pending(row["pending_json"])
         return {
             "id": int(row["id"]),
-            "scope": str(row["scope"]),
+            "scope": raw_scope,
+            "base_scope": base_scope,
+            "conversation_id": conversation_id,
             "persona_id": row["persona_id"],
-            "profile": ProfileManager._parse_profile_json(row["profile_json"]),
-            "pending": ProfileManager._parse_pending(row["pending_json"]),
+            "display_title": str(profile_doc.get(PROFILE_TITLE_KEY) or ""),
+            "profile": profile_doc,
+            "pending": pending_list,
+            "pending_count": len(pending_list),
             "version": int(row["version"] or 0),
             "created_at": float(row["created_at"] or 0.0),
             "updated_at": float(row["updated_at"] or 0.0),
@@ -891,6 +948,8 @@ def _diff_profile(
 ) -> list[str]:
     """Return ``section.field`` names whose value changed."""
     changed: list[str] = []
+    if str(before.get(PROFILE_TITLE_KEY) or "") != str(after.get(PROFILE_TITLE_KEY) or ""):
+        changed.append("meta.display_title")
     for section in PROFILE_SECTIONS:
         before_fields = before.get(section) or {}
         after_fields = after.get(section) or {}
@@ -909,6 +968,13 @@ def _apply_patch(
         raise ValueError("patch must be an object")
     for raw_key, raw_value in patch.items():
         key = str(raw_key)
+        if key in {PROFILE_TITLE_KEY, "display_title", "meta.display_title"}:
+            title = normalize_display_title(raw_value)
+            if title:
+                updated[PROFILE_TITLE_KEY] = title
+            else:
+                updated.pop(PROFILE_TITLE_KEY, None)
+            continue
         if "." in key:
             section, _, field = key.partition(".")
             section_value: Any = {field: raw_value}

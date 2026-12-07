@@ -58,8 +58,10 @@ class ProfileHandler:
         persona_id = (
             self.utils.optional_text(persona_raw) if persona_raw is not None else None
         )
+        conversation_id = self.utils.optional_text(request.args.get("conversation_id"))
+        keyword = self.utils.optional_text(request.args.get("keyword"))
         try:
-            if scope and persona_raw is not None:
+            if scope and persona_raw is not None and not conversation_id and not keyword:
                 profile = await manager.get_profile(scope, persona_id)
                 return self.utils.ok(
                     {
@@ -68,7 +70,12 @@ class ProfileHandler:
                         "total": 0 if profile is None else 1,
                     }
                 )
-            profiles = await manager.list_profiles(scope, persona_id)
+            profiles = await manager.list_profiles(
+                scope,
+                persona_id,
+                conversation_id=conversation_id,
+                keyword=keyword,
+            )
             return self.utils.ok({"profiles": profiles, "total": len(profiles)})
         except Exception as exc:
             logger.error("获取用户档案列表失败: %s", exc, exc_info=True)
